@@ -4176,8 +4176,11 @@ upg_restore_configs() {
         local c="${UPG_GUAC_CERT}" k="${UPG_GUAC_KEY}"
         # During an upgrade we only re-apply paths that were already in use.
         # Inventing a path the RPM never had would stop guacd from starting.
+        # A replacement certificate is written to the paths guacd already uses
+        # (upg_replace_certificate, right after this step); the script's default
+        # paths come into play only when guacd.conf names none.
         if [[ "${DO_CERT_REPLACE}" == "yes" ]]; then
-            c="${GW_CERT_PEM}"; k="${GW_KEY_PEM}"
+            c="${UPG_GUAC_CERT:-${GW_CERT_PEM}}"; k="${UPG_GUAC_KEY:-${GW_KEY_PEM}}"
         fi
         if [[ -z "${c}" || -z "${k}" ]]; then
             log "ERROR" "InternalCommunicationType=TLS but guacd.conf has no [ssl] certificate/key configured."
@@ -4192,7 +4195,11 @@ upg_restore_configs() {
         grep -qE '^\[ssl\]' "${GUACD_CONF}" || printf '\n[ssl]\nserver_certificate = %s\nserver_key = %s\n' "${c}" "${k}" >> "${GUACD_CONF}"
         log "OK" "guacd.conf: [ssl] -> ${c} / ${k}"
         if [[ ! -f "${c}" || ! -f "${k}" ]]; then
-            log "ERROR" "The certificate or key referenced by guacd.conf does not exist - guacd will not start"
+            if [[ "${DO_CERT_REPLACE}" == "yes" ]]; then
+                log "INFO" "guacd.conf: the certificate and key are written by the certificate replacement that follows"
+            else
+                log "ERROR" "The certificate or key referenced by guacd.conf does not exist - guacd will not start"
+            fi
         fi
         { echo "=== guacd.conf (after upgrade) ==="; cat "${GUACD_CONF}"; echo "================================="; } >> "${LOG_FILE}"
     fi
