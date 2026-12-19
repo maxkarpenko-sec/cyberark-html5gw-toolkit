@@ -4304,7 +4304,17 @@ upg_clean_webapp() {
     log "STEP" "--- Clearing the previously exploded webapp ---"
     # Tomcat does not always redeploy a war over an existing exploded directory
     # with a newer timestamp, which is how a stale webapp survives an upgrade.
+    # It is removed only when something brings it back: guac.war beside it, or
+    # the package this run installs. Without either it is the only copy.
+    local returns=false
+    [[ -f "${CATALINA_HOME}/webapps/guac.war" ]] && returns=true
+    [[ "${RUN_MODE}" == "upgrade" ]] && returns=true
+    [[ "${R_OPT_RPM:-no}" == "yes" && -f "${RPM_FILE:-}" ]] && returns=true
     if [[ -d "${CATALINA_HOME}/webapps/guac" ]]; then
+        if ! ${returns}; then
+            log "WARN" "guac.war is not in ${CATALINA_HOME}/webapps and the package is not reinstalled in this run - the exploded webapp is the only copy and is kept"
+            return 0
+        fi
         run "Remove ${CATALINA_HOME}/webapps/guac" rm -rf "${CATALINA_HOME}/webapps/guac"
     else
         log "INFO" "No exploded guac directory"
