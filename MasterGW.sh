@@ -300,7 +300,7 @@ check_os() {
 find_install_files() {
     log "STEP" "--- Locating installation files ---"
     if [[ -z "${INSTALL_DIR}" ]]; then
-        if find /tmp -maxdepth 1 -name 'CARKpsmgw-*.rpm' 2>/dev/null | grep -q .; then
+        if grep -q . < <(find /tmp -maxdepth 1 -name 'CARKpsmgw-*.rpm' 2>/dev/null); then
             INSTALL_DIR="/tmp"
         else
             while true; do
@@ -1062,8 +1062,11 @@ rpms_for_missing() {   # <dnf output> <dir>...
             [[ -n "${d}" && -d "${d}" ]] || continue
             while IFS= read -r f; do
                 case "${f##*/}" in CARKpsmgw-*) continue ;; esac
-                if rpm -qp --provides "${f}" 2>/dev/null | awk '{print $1}' | grep -qxF -- "${cap}" \
-                   || { [[ "${cap}" == /* ]] && rpm -qpl "${f}" 2>/dev/null | grep -qxF -- "${cap}"; }; then
+                # grep's own status is taken (input by redirection): in a pipeline under
+                # pipefail an early match ends grep, the writer dies of SIGPIPE and a
+                # package that DOES provide the capability is reported as not providing it
+                if grep -qxF -- "${cap}" < <(rpm -qp --provides "${f}" 2>/dev/null | awk '{print $1}') \
+                   || { [[ "${cap}" == /* ]] && grep -qxF -- "${cap}" < <(rpm -qpl "${f}" 2>/dev/null); }; then
                     echo "${f}"; continue 3
                 fi
             done < <(find "${d}" -maxdepth 2 -name '*.rpm' 2>/dev/null | sort -V)
@@ -1139,7 +1142,7 @@ java_install_tarball() {
 java_register_alternatives() {
     [[ -x "${JAVA_BIN}" ]] || return 0
     local jb; jb="$(readlink -f "${JAVA_BIN}")"     # alternatives knows real paths only
-    if ! update-alternatives --display java 2>/dev/null | grep -q "^${jb} "; then
+    if ! grep -q "^${jb} " < <(update-alternatives --display java 2>/dev/null); then
         run "Register ${jb} with alternatives" \
             update-alternatives --install /usr/bin/java java "${jb}" 20000 || true
     fi
@@ -2009,7 +2012,7 @@ EOF
         for svc in cups.service cups.socket avahi-daemon.service avahi-daemon.socket bluetooth.service \
                    rpcbind.service rpcbind.socket nfs-client.target smb.service dovecot.service named.service \
                    vsftpd.service telnet.socket; do
-            if systemctl list-unit-files --no-pager --no-legend "${svc}" 2>/dev/null | grep -q .; then
+            if grep -q . < <(systemctl list-unit-files --no-pager --no-legend "${svc}" 2>/dev/null); then
                 systemctl disable --now "${svc}" >>"${LOG_FILE}" 2>&1 && stopped=$((stopped+1))
             fi
         done
@@ -2072,7 +2075,7 @@ EOF
 
     # ---- time synchronisation ----------------------------------------------
     if [[ "${HARD_HOST_TIME}" == "yes" ]]; then
-        if systemctl list-unit-files --no-pager --no-legend 'chronyd*' 2>/dev/null | grep -q .; then
+        if grep -q . < <(systemctl list-unit-files --no-pager --no-legend 'chronyd*' 2>/dev/null); then
             systemctl enable --now chronyd >>"${LOG_FILE}" 2>&1 \
                 && hh_ok "chronyd enabled (JWT validation depends on the clock)" \
                 || hh_warn "could not enable chronyd"
@@ -2720,7 +2723,7 @@ cert_desc() {
 }
 # p11-kit takes only CA certificates from the anchors into the Java store
 # (Red Hat KB 7135126: the server certificate placed there was not imported).
-cert_is_ca() { openssl x509 -in "$1" -noout -text 2>/dev/null | grep -q 'CA:TRUE'; }
+cert_is_ca() { grep -q 'CA:TRUE' < <(openssl x509 -in "$1" -noout -text 2>/dev/null); }
 
 # Split a PEM (one or many certificates) or DER file into <dir>/cert-N.pem;
 # prints the files that hold a valid certificate.
@@ -3079,7 +3082,7 @@ url_host_port() {
 cert_matches_host() {   # <pem> <host>
     local opt="-checkhost"
     [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$2" == *:* ]] && opt="-checkip"
-    openssl x509 -in "$1" -noout "${opt}" "$2" 2>/dev/null | grep -q 'does match certificate'
+    grep -q 'does match certificate' < <(openssl x509 -in "$1" -noout "${opt}" "$2" 2>/dev/null)
 }
 
 # The names a certificate is issued for, on one line.
@@ -3393,7 +3396,7 @@ PYEOF
 upg_find_files() {
     log "STEP" "--- Locating upgrade files ---"
     if [[ -z "${INSTALL_DIR}" ]]; then
-        if find /tmp -maxdepth 1 -name 'CARKpsmgw-*.rpm' 2>/dev/null | grep -q .; then
+        if grep -q . < <(find /tmp -maxdepth 1 -name 'CARKpsmgw-*.rpm' 2>/dev/null); then
             INSTALL_DIR="/tmp"
         else
             while true; do
@@ -4561,7 +4564,7 @@ rpm_transaction() {
     # Documented step after the RPM: the system java is the gateway's JVM
     # (the package may have pulled another JDK in as a dependency).
     if [[ -n "${JAVA_BIN}" && -x "${JAVA_BIN}" ]] \
-       && update-alternatives --display java 2>/dev/null | grep -q "^$(readlink -f "${JAVA_BIN}") "; then
+       && grep -q "^$(readlink -f "${JAVA_BIN}") " < <(update-alternatives --display java 2>/dev/null); then
         run "update-alternatives --set java" update-alternatives --set java "$(readlink -f "${JAVA_BIN}")" || true
     fi
     # Remember the dnf transaction so the RPM step itself can be rolled back.
@@ -4769,7 +4772,7 @@ upg_verify() {
     fi
 
     # 7. listening port
-    if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ":${CONNECTOR_PORT}[[:space:]]"; then
+    if command -v ss >/dev/null 2>&1 && grep -q ":${CONNECTOR_PORT}[[:space:]]" < <(ss -ltn 2>/dev/null); then
         chk_ok "Port ${CONNECTOR_PORT}/tcp is listening"
     else
         chk_fail "Nothing is listening on port ${CONNECTOR_PORT}/tcp"
@@ -5718,7 +5721,7 @@ pf_state_upgrade() {
         && pf_ok "Service account psmgwuser exists (owner of guacd)" \
         || pf_warn "psmgwuser not found - it is created by the RPM; certificate permissions will be set afterwards"
 
-    if systemctl list-unit-files --no-pager --no-legend 'guacd*' 2>/dev/null | grep -q . \
+    if grep -q . < <(systemctl list-unit-files --no-pager --no-legend 'guacd*' 2>/dev/null) \
        || systemctl cat guacd >/dev/null 2>&1; then
         pf_ok "guacd unit is registered"
     else
@@ -6275,7 +6278,7 @@ preflight_install() {
         pf_ok "${CATALINA_HOME} is free"
     fi
     if command -v ss >/dev/null 2>&1; then
-        ss -ltn 2>/dev/null | grep -q ":${CONNECTOR_PORT}[[:space:]]" \
+        grep -q ":${CONNECTOR_PORT}[[:space:]]" < <(ss -ltn 2>/dev/null) \
             && pf_warn "Port ${CONNECTOR_PORT}/tcp is already in use by another process" \
             || pf_ok "Port ${CONNECTOR_PORT}/tcp is free"
     fi
