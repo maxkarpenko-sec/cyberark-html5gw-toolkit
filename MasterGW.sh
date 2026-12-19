@@ -2539,38 +2539,102 @@ resolve_java_paths() {
     java_set_home "$(readlink -f "${JAVA_BIN}" | sed 's:/bin/java::')"
 }
 
+# Is <dir> a directory that holds nothing but the listed files (compared by real
+# path)? Prints the first entry that is not one of them and returns 1 otherwise.
+dir_holds_only() {   # <dir> <real path of a file>...
+    local dir="$1" e r f known; shift
+    while IFS= read -r -d '' e; do
+        r="$(readlink -f "${e}" 2>/dev/null || echo "${e}")"; known=0
+        for f in "$@"; do [[ "${r}" == "${f}" ]] && { known=1; break; }; done
+        [[ ${known} -eq 1 ]] || { printf '%s' "${e}"; return 1; }
+    done < <(find "${dir}" -mindepth 1 ! -type d -print0 2>/dev/null)
+    return 0
+}
+
+# Can <user> read <file>? Tested as that user: root reads everything, so a test
+# run by this script itself proves nothing. Returns 2 when it cannot be tested.
+user_can_read() {   # <user> <file>
+    command -v runuser >/dev/null 2>&1 && id "$1" &>/dev/null || return 2
+    runuser -u "$1" -- test -r "$2" 2>/dev/null
+}
+
 # Give guacd (psmgwuser) access to the certificate/key. The documentation does
 # "chown -R psmgwuser:psmgwuser <certificate directory>" for a directory made
-# for it (example /opt/psmcerts). That is done only for such a directory: the
-# script's own CERT_DIR or a first-level directory under /opt. A certificate in
-# a shared place (/etc/pki/tls/certs, a home directory, the Tomcat tree of the
-# install example /opt/tomcat/cert.crt) gets file-level access only - a
-# recursive chown there would break system trust or the Tomcat tree.
+# for it (example /opt/psmcerts). That is done only for such a directory - the
+# script's own CERT_DIR or a first-level directory under /opt - and only while
+# it holds nothing but guacd's own files. Operators keep other things next to
+# the guacd certificate, typically the Tomcat keystore (/opt/certs/tomcat.jks):
+# a recursive chown hands it to psmgwuser, Tomcat can no longer open it and
+# stops listening on the TLS port. A directory with anything else in it, a
+# shared place (/etc/pki/tls/certs, a home directory) or the Tomcat tree gets
+# file-level access only; every other file keeps its owner. Whatever the case,
+# the result is tested as psmgwuser.
 grant_guacd_access() {
     id psmgwuser &>/dev/null || return 0
-    local f dir granted=0
+    local f dir="" other="" own=() rc
     for f in "$@"; do
         [[ -n "${f}" && -e "${f}" ]] || continue
         chown psmgwuser:psmgwuser "${f}" 2>/dev/null || true
         chmod 640 "${f}" 2>/dev/null || true
         log "OK" "psmgwuser granted access to ${f}"
-        granted=$((granted+1))
+        [[ -n "${dir}" ]] || dir="$(dirname "${f}")"
+        own+=("$(readlink -f "${f}" 2>/dev/null || echo "${f}")")
     done
-    [[ "${granted}" -gt 0 ]] || return 0
-    dir="$(dirname "${1}")"
+    [[ ${#own[@]} -gt 0 ]] || return 0
     case "${dir}" in
-        "" | / | /opt | /etc | /usr | /var | /root | /home | /tmp | "${CATALINA_HOME}" | "${CATALINA_HOME}"/*)
+        "" | . | / | /opt | /etc | /usr | /var | /root | /home | /tmp | "${CATALINA_HOME}" | "${CATALINA_HOME}"/*)
             log "INFO" "Skipping recursive chown of ${dir} (Tomcat tree or system directory)" ;;
         "${CERT_DIR%/}" | /opt/[!/]*)
-            if [[ "${dir}" == "${CERT_DIR%/}" || "${dir}" != /opt/*/* ]]; then
+            if [[ "${dir}" != "${CERT_DIR%/}" && "${dir}" == /opt/*/* ]]; then
+                log "INFO" "Skipping recursive chown of ${dir} (not a dedicated certificate directory)"
+            elif other="$(dir_holds_only "${dir}" "${own[@]}")"; then
                 chown -R psmgwuser:psmgwuser "${dir}" 2>/dev/null || true
                 log "OK" "psmgwuser owns the certificate directory ${dir}"
             else
-                log "INFO" "Skipping recursive chown of ${dir} (not a dedicated certificate directory)"
+                log "INFO" "${dir} also holds files that are not guacd's (${other}) - they keep their owner; only the guacd files were handed to psmgwuser"
             fi ;;
         *)
             log "INFO" "Skipping recursive chown of ${dir} (shared or system directory)" ;;
     esac
+    # The owner of the files is right now; what can still be in the way is the
+    # directory itself (created under a strict umask, or owned by another
+    # service). Passing through it is all guacd needs.
+    for f in "${own[@]}"; do
+        user_can_read psmgwuser "${f}"; rc=$?
+        [[ ${rc} -eq 0 || ${rc} -eq 2 ]] && continue
+        dir="$(dirname "${f}")"
+        if command -v setfacl >/dev/null 2>&1 && setfacl -m u:psmgwuser:x "${dir}" 2>/dev/null; then
+            logf "INFO" "ACL u:psmgwuser:x set on ${dir}"
+        else
+            chmod o+x "${dir}" 2>/dev/null || true
+            logf "INFO" "chmod o+x ${dir}"
+        fi
+        if user_can_read psmgwuser "${f}"; then
+            log "OK" "psmgwuser can pass through ${dir} (search permission added; other files there are untouched)"
+        else
+            log "ERROR" "psmgwuser still cannot read ${f} - guacd will not start; check the permissions of ${dir} and of the directories above it"
+        fi
+    done
+    return 0
+}
+
+# The keystore belongs to the Tomcat service user. A keystore that only another
+# account can open passes every keytool test of this script (root reads it) and
+# still leaves Tomcat without TLS - nothing listens on the connector port. So
+# the access is tested as the service user and put right before the start.
+ensure_keystore_access() {
+    local ks="${KEYSTORE}" rc
+    [[ -n "${ks}" && -f "${ks}" ]] || return 0
+    user_can_read "${UPG_TOMCAT_USER}" "${ks}"; rc=$?
+    [[ ${rc} -eq 1 ]] || return 0
+    log "WARN" "The Tomcat service user ${UPG_TOMCAT_USER} cannot read the keystore ${ks} (owner $(stat -c '%U:%G, mode %a' "${ks}" 2>/dev/null)) - Tomcat would start without TLS"
+    chown "${UPG_TOMCAT_USER}:${UPG_TOMCAT_GROUP}" "${ks}" 2>/dev/null || true
+    chmod 600 "${ks}" 2>/dev/null || true
+    if user_can_read "${UPG_TOMCAT_USER}" "${ks}"; then
+        log "OK" "Keystore handed back to ${UPG_TOMCAT_USER}:${UPG_TOMCAT_GROUP} (mode 600)"
+    else
+        log "ERROR" "${UPG_TOMCAT_USER} still cannot read ${ks} - check the permissions of $(dirname "${ks}") and of the directories above it"
+    fi
     return 0
 }
 
@@ -4446,6 +4510,13 @@ upg_verify() {
     [[ "${DO_CERT_REPLACE}" == "yes" ]] && kspass="${KEYSTORE_PASS}"
     if [[ -n "${KEYSTORE}" && -f "${KEYSTORE}" ]]; then
         chk_ok "Keystore present: ${KEYSTORE}"
+        local ksrc=0
+        user_can_read "${UPG_TOMCAT_USER}" "${KEYSTORE}" || ksrc=$?
+        if [[ ${ksrc} -eq 0 ]]; then
+            chk_ok "Keystore is readable by the Tomcat service user (${UPG_TOMCAT_USER})"
+        elif [[ ${ksrc} -eq 1 ]]; then
+            chk_fail "The Tomcat service user ${UPG_TOMCAT_USER} cannot read ${KEYSTORE} (owner $(stat -c '%U:%G, mode %a' "${KEYSTORE}" 2>/dev/null)) - Tomcat cannot serve TLS: chown ${UPG_TOMCAT_USER}:${UPG_TOMCAT_GROUP} ${KEYSTORE} && chmod 600 ${KEYSTORE}"
+        fi
         if [[ -n "${kspass}" && -x "$(kt_of "${JAVA_HOME_DIR}")" ]]; then
             export _KSCHK="${kspass}"
             if "$(kt_of "${JAVA_HOME_DIR}")" -list -keystore "${KEYSTORE}" \
@@ -6499,6 +6570,7 @@ service_phase2() {
     verify_connector_form || log "WARN" "Fix server.xml before the services are started"
     upg_check_firewall
     trust_apply                # last before the start: an OS-rebuilt cacerts gets its aliases back
+    ensure_keystore_access     # Tomcat's own user must be able to open the keystore
     upg_start_services
     if [[ "${PROD_START_SERVICES}" == "yes" ]]; then
         upg_verify
@@ -6606,6 +6678,7 @@ run_upgrade() {
     verify_connector_form || log "WARN" "Fix server.xml before the services are started"
     upg_check_firewall
     trust_apply                # after the RPM (dnf may have rebuilt cacerts) and the certificate swap
+    ensure_keystore_access     # Tomcat's own user must be able to open the keystore
     upg_start_services
 
     if [[ "${PROD_START_SERVICES}" == "yes" ]]; then
