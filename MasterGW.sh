@@ -3702,6 +3702,11 @@ upg_summary() {
     printf '  Trust aliases:        verified and restored before the start (saved copies: %s)\n' "${TRUST_SAVE_DIR}"
     ${full} && printf '  RPM GPG check:        %s\n' "$(${HAS_GPG_KEY} && echo Yes || echo No)"
     echo "${CYAN}${BOLD}============================================================${NC}"
+    # the pre-flight can drop a replacement that would break PVWA trust
+    if [[ "${RUN_MODE}" == "certs" ]] && ! certs_selected && [[ "${t_pvwa}" == "no" ]] \
+       && [[ "$(conf_get "${WEBAPP_CONF}" EndPointAddress)" == "${UPG_PSMGW_ENDPOINT}" ]]; then
+        echo "${YELLOW}  NOTE: nothing is left to replace - this run would only restart the services and put the trust aliases back.${NC}"
+    fi
     echo "${YELLOW}  tomcat and guacd will be stopped - active HTML5 sessions will drop.${NC}"
     confirm "Start the ${ttl,,}?" || { log "INFO" "Cancelled by user"; exit 0; }
 }
@@ -5772,16 +5777,53 @@ pf_state_upgrade() {
 }
 
 # ------------------------------------------------ configuration and certs --
+# The certificates the trust store holds once this run has done its imports:
+# the entries of the aliases this run replaces leave it (trust_import puts the
+# new file in their place), their new files come in, and so do the saved copies
+# of aliases the store has lost. Sets PF_TRUST_REPL to the replaced aliases.
+#   0 the run changes what the store holds | 1 it does not
+PF_TRUST_REPL=""
+pf_trust_after() {   # <store_dump dir> <out bundle> <scratch dir>
+    local st="$1" out="$2" scr="$3" a f n nm fp skip i=0 changed=1 repl=() have=" "
+    for a in jwt_endpoint_cert jwt_chain_ca jwt_intermediate_ca; do
+        f="$(trust_new_file "${a}")"
+        [[ -n "${f}" && -s "${f}" ]] && repl+=("${a}")
+    done
+    : > "${out}"
+    while IFS=$'\t' read -r n nm fp; do
+        have+="${nm} "
+        skip=false
+        for a in ${repl[@]+"${repl[@]}"}; do
+            [[ "${nm}" == "${a}" || "${nm}" =~ ^${a}_[2-9]$ ]] && skip=true
+        done
+        ${skip} || cat "${st}/${n}.pem" >> "${out}" 2>/dev/null
+    done < "${st}/index"
+    for a in ${repl[@]+"${repl[@]}"}; do
+        i=$((i+1)); pem_append "$(trust_new_file "${a}")" "${out}" "${scr}/new${i}"; changed=0
+    done
+    for f in "${TRUST_SAVE_DIR}"/*.pem; do
+        [[ -s "${f}" ]] || continue
+        a="$(basename "${f}" .pem)"
+        [[ "${have}" == *" ${a} "* ]] && continue      # in the store: the store's own entry counts
+        i=$((i+1)); pem_append "${f}" "${out}" "${scr}/sav${i}"; changed=0
+    done
+    PF_TRUST_REPL="${repl[*]-}"
+    return ${changed}
+}
+
 # Is the chain PVWA serves right now accepted by the trust store Tomcat runs
-# with - as it is, or once this run has imported its certificates?
-#   0 trusted | 1 not yet, this run fixes it | 2 unresolved (a STOP is recorded)
+# with - as it is, and as this run leaves it? A run that replaces a PVWA alias
+# with a file of another CA would break a store that works now; that is caught
+# here, before anything is stopped.
+#   0 trusted | 1 settled here (fixed, or decided by the operator)
+#   2 unresolved (a STOP is recorded)
 #   3 could not be tested (no address, PVWA silent, store unreadable)
 # Expects _PFCA (password of the current store) in the environment.
 pf_pvwa_trust() {
-    local kt tmp bundle plus rc=0 prc=0 f c p n=0
+    local kt tmp bundle after rc=0 arc=0 prc=0 c p a n=0 keep
     [[ -n "${UPG_PSMGW_ENDPOINT}" ]] || return 3
     kt="$(kt_of "${UPG_JAVA_CUR_HOME}")"
-    tmp="$(mktemp -d)"; bundle="${tmp}/store.pem"; plus="${tmp}/plus.pem"
+    tmp="$(mktemp -d)"; bundle="${tmp}/store.pem"; after="${tmp}/after.pem"
     if ! store_dump "${kt}" "${UPG_JAVA_CUR_CACERTS}" _PFCA "${tmp}/st"; then
         rm -rf "${tmp}"
         pf_info "The current trust store could not be listed - PVWA trust is tested in the final checks"
@@ -5789,37 +5831,70 @@ pf_pvwa_trust() {
     fi
     cat "${tmp}"/st/*.pem > "${bundle}" 2>/dev/null
     pvwa_trust_probe "${bundle}" "${UPG_PSMGW_ENDPOINT}" || rc=$?
+    if [[ ${rc} -ge 3 ]]; then
+        pf_info "The certificate chain of PVWA could not be read now - trust is tested in the final checks"
+        rm -rf "${tmp}"; return 3
+    fi
+
+    # The same test against the store as this run leaves it.
+    arc=${rc}
+    if pf_trust_after "${tmp}/st" "${after}" "${tmp}/a0"; then
+        arc=0; pvwa_trust_probe "${after}" "${UPG_PSMGW_ENDPOINT}" || arc=$?
+        [[ ${arc} -ge 3 ]] && arc=${rc}
+    fi
+
+    if [[ ${rc} -ne 1 && ${arc} -eq 1 ]]; then
+        # Trusted now, not after the run: a replacement file is not the CA of
+        # the certificate PVWA serves.
+        pf_warn "The trust store accepts the chain ${PVWA_HOST}:${PVWA_PORT} serves now, but would NOT after this run: the file given for ${PF_TRUST_REPL// /, } is not the CA of the current PVWA certificate"
+        pf_info "PVWA certificate: ${PVWA_LEAF}"
+        pf_info "Issued by:        ${PVWA_ISSUER:-?}"
+        c="$(pf_choose "Replacing ${PF_TRUST_REPL// /, } with that file would break JWT validation." \
+             "Keep the entries that work now - the replacement is dropped" \
+             "Replace anyway (no session opens until PVWA has a certificate of the new CA)")"
+        if [[ "${c}" != "1" ]]; then
+            pf_warn "Replacing ${PF_TRUST_REPL// /, } anyway - PVWA will not be trusted after this run"
+            rm -rf "${tmp}"; return 1
+        fi
+        keep="${PF_TRUST_REPL}"
+        for a in ${keep}; do
+            case "${a}" in
+                jwt_endpoint_cert)   CERT_PVWA_CA=""; R_OPT_CERT_PVWA="no" ;;
+                jwt_chain_ca)        CERT_ROOT_CA=""; R_OPT_CERT_ROOT="no" ;;
+                jwt_intermediate_ca) CERT_INT_CA="";  R_OPT_CERT_INT="no" ;;
+            esac
+        done
+        pf_fix "The replacement of ${keep// /, } is dropped - the trust store entries that work now are kept"
+        arc=${rc}
+        pf_trust_after "${tmp}/st" "${after}" "${tmp}/a1" || cp "${bundle}" "${after}"
+        if [[ ${rc} -eq 0 ]]; then rm -rf "${tmp}"; return 1; fi
+    fi
 
     if [[ ${rc} -eq 1 ]]; then
-        # Not trusted as the store is now. Will the files of this run, or the
-        # saved copies that are put back before the start, change that?
-        cp "${bundle}" "${plus}"
-        for f in "${CERT_PVWA_CA}" "${CERT_ROOT_CA}" "${CERT_INT_CA}" "${TRUST_SAVE_DIR}"/*.pem; do
-            [[ -n "${f}" && -s "${f}" ]] || continue
-            n=$((n+1)); pem_append "${f}" "${plus}" "${tmp}/x${n}"
-        done
-        prc=0; pvwa_trust_probe "${plus}" "${UPG_PSMGW_ENDPOINT}" || prc=$?
-        if [[ ${prc} -eq 0 || ${prc} -eq 2 ]]; then
+        # Not trusted as the store is now.
+        if [[ ${arc} -eq 0 || ${arc} -eq 2 ]]; then
             pf_warn "The trust store as it is now does NOT accept the chain ${PVWA_HOST}:${PVWA_PORT} serves; the certificates this run imports or puts back make it accepted"
-            [[ ${prc} -eq 2 ]] && rc=2 || { rm -rf "${tmp}"; return 1; }
+            [[ ${arc} -eq 2 ]] && rc=2 || { rm -rf "${tmp}"; return 1; }
         else
             pf_warn "The JVM does NOT trust the chain ${PVWA_HOST}:${PVWA_PORT} serves - JWT validation fails with PKIX and no session opens"
             pf_info "PVWA certificate: ${PVWA_LEAF}"
             pf_info "Issued by:        ${PVWA_ISSUER:-?}"
+            [[ -n "${PF_TRUST_REPL}" ]] && pf_info "The file(s) given for ${PF_TRUST_REPL// /, } do not make it trusted either"
             while :; do
                 c="$(pf_choose "The CA that signed the CURRENT PVWA certificate must be in the trust store." \
                      "Point at that CA file - it is imported as jwt_endpoint_cert" \
                      "Continue without it")"
                 [[ "${c}" == "1" ]] || break
                 p="$(pf_ask_path "CA certificate that issued the PVWA certificate (PEM or DER)")" || break
-                n=$((n+1)); cp "${bundle}" "${plus}"; pem_append "${p}" "${plus}" "${tmp}/x${n}"
-                prc=0; pvwa_trust_probe "${plus}" "${UPG_PSMGW_ENDPOINT}" || prc=$?
+                keep="${CERT_PVWA_CA}"; CERT_PVWA_CA="${p}"; n=$((n+1))
+                pf_trust_after "${tmp}/st" "${after}" "${tmp}/b${n}" || cp "${bundle}" "${after}"
+                prc=0; pvwa_trust_probe "${after}" "${UPG_PSMGW_ENDPOINT}" || prc=$?
                 if [[ ${prc} -eq 0 || ${prc} -eq 2 ]]; then
-                    CERT_PVWA_CA="${p}"
                     pf_fix "PVWA CA: ${p} completes the chain - it is imported as jwt_endpoint_cert before the start"
                     [[ ${prc} -eq 2 ]] && { rc=2; break; }
                     rm -rf "${tmp}"; return 1
                 fi
+                CERT_PVWA_CA="${keep}"
                 echo "${RED}  ${p} does not complete the chain of ${PVWA_HOST} - the issuer needed is: ${PVWA_ISSUER:-?}${NC}"
             done
             if [[ ${rc} -ne 2 ]]; then
@@ -5831,7 +5906,11 @@ pf_pvwa_trust() {
     fi
 
     case "${rc}" in
-        0)  pf_ok "The JVM trust store accepts the chain ${PVWA_HOST}:${PVWA_PORT} serves, and the certificate is issued for that name"
+        0)  if [[ -n "${PF_TRUST_REPL}" ]]; then
+                pf_ok "The JVM trust store accepts the chain ${PVWA_HOST}:${PVWA_PORT} serves, now and with the file(s) given for ${PF_TRUST_REPL// /, }; the certificate is issued for that name"
+            else
+                pf_ok "The JVM trust store accepts the chain ${PVWA_HOST}:${PVWA_PORT} serves, and the certificate is issued for that name"
+            fi
             rm -rf "${tmp}"; return 0 ;;
         2)  pf_warn "The PVWA certificate is not issued for ${PVWA_HOST} (it covers: ${PVWA_SAN:-no SAN entries}) - Java rejects it and JWT validation fails"
             c="$(pf_choose "EndPointAddress must use a name the PVWA certificate covers." \
@@ -5840,7 +5919,8 @@ pf_pvwa_trust() {
             if [[ "${c}" == "1" ]]; then
                 NEW_PVWA_ADDRESS=""
                 if certs_ask_endpoint; then
-                    prc=0; pvwa_trust_probe "$( [[ -s "${plus}" ]] && echo "${plus}" || echo "${bundle}" )" "${UPG_PSMGW_ENDPOINT}" || prc=$?
+                    [[ -s "${after}" ]] || cp "${bundle}" "${after}"
+                    prc=0; pvwa_trust_probe "${after}" "${UPG_PSMGW_ENDPOINT}" || prc=$?
                     if [[ ${prc} -eq 0 ]]; then
                         pf_fix "EndPointAddress ${UPG_PSMGW_ENDPOINT}: the certificate covers this name and the chain is trusted"
                         rm -rf "${tmp}"; return 1
@@ -5851,9 +5931,9 @@ pf_pvwa_trust() {
             rm -rf "${tmp}"
             pf_stop "EndPointAddress uses a name the PVWA certificate does not cover (it covers: ${PVWA_SAN:-no SAN entries})"
             return 2 ;;
-        *)  pf_info "The certificate chain of PVWA could not be read now - trust is tested in the final checks"
-            rm -rf "${tmp}"; return 3 ;;
     esac
+    rm -rf "${tmp}"
+    return 3
 }
 
 pf_config_upgrade() {
