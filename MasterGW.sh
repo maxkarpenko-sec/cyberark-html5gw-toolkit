@@ -7,8 +7,9 @@
 #  Tested on: Rocky Linux 9.6  |  CARKpsmgw 14.6.x - 15.2.x
 #  License  : MIT. Provided "as-is", without warranty. Test before production use.
 #
-#  Purpose  : Interactive / unattended INSTALLATION, UPGRADE and REPAIR of the
-#             CyberArk PSM HTML5 Gateway from the official RPM distribution.
+#  Purpose  : Interactive / unattended INSTALLATION, UPGRADE, REPAIR and
+#             read-only ANALYSIS of the CyberArk PSM HTML5 Gateway, from the
+#             official RPM distribution.
 #             Install mode : Tomcat deployment, TLS keystore build, guacd
 #                            configuration, firewalld port-forwarding, JVM
 #                            trust-store setup.
@@ -23,6 +24,9 @@
 #             Certificates : replacement of each certificate (gateway, root
 #                            CA, intermediate CA, PVWA CA, PSM CA) and of the
 #                            PVWA address, then the same verification.
+#             Analyze mode : read-only. The same verification plus the checks
+#                            only a diagnosis needs; reports what does not
+#                            work and how to fix it. Nothing is changed.
 #             Every mode restores the JVM trust-store aliases before Tomcat
 #             starts. The mode is chosen on the first screen.
 #  Java     : 8, 11, 17, 21 (25) - RHEL/Rocky OpenJDK packages, vendor RPMs,
@@ -259,7 +263,7 @@ find_files() {
 print_banner() {
     echo "${CYAN}${BOLD}"
     echo "============================================================"
-    echo "  CyberArk PSM HTML5 Gateway - Install / Upgrade / Repair v${SCRIPT_VERSION}"
+    echo "  CyberArk PSM HTML5 Gateway - Install / Upgrade / Repair / Analyze v${SCRIPT_VERSION}"
     echo "  by Max Karpenko | supports 14.6 - 15.2 | log: ${LOG_FILE}"
     echo "============================================================"
     echo "${NC}"
@@ -2217,7 +2221,7 @@ verify_and_report() {
 #  version-specific statement in the documentation.
 # =============================================================================
 
-RUN_MODE="${RUN_MODE:-}"          # install | upgrade | update | repair | certs  (asked if empty)
+RUN_MODE="${RUN_MODE:-}"          # install | upgrade | update | repair | certs | analyze  (start menu; pre-set it to skip the menu)
 
 # --- discovered state of the CURRENT installation ---------------------------
 UPG_CUR_VER=""            # CARKpsmgw version currently installed
@@ -2920,6 +2924,9 @@ trust_system_baseline() {   # <out file>
         && [[ -s "$1" ]]
 }
 
+TRUST_DRYRUN=false     # report only: nothing is saved (analysis)
+TRUST_UNSAVED=()       # filled in a dry run: hand-imported aliases without a saved copy
+
 # Certificates that were imported with keytool into a store the OS regenerates.
 # Copies used to be kept of this script's own aliases only, so the next rebuild
 # of the store (update-ca-trust run by hand, a ca-certificates update) removed
@@ -2951,9 +2958,14 @@ trust_inventory() {   # <keytool> <dump of the store as it was before this run>
         if [[ ! "${a}" =~ ^[A-Za-z0-9._-]+$ ]]; then odd+=("'${a}'"); continue; fi
         f="${TRUST_SAVE_DIR}/${a}.pem"
         [[ -s "${f}" && "$(cert_fp "${f}")" == "${fp}" ]] && continue   # saved by an earlier run
+        if ${TRUST_DRYRUN}; then TRUST_UNSAVED+=("${a}"); continue; fi
         trust_save "${a}" "${snap}/${n}.pem"
         saved+=("${a}")
     done < "${snap}/index"
+    if ${TRUST_DRYRUN}; then
+        [[ ${#odd[@]} -gt 0 ]] && TRUST_UNSAVED+=("${odd[@]}")
+        rm -rf "${tmp}"; return 0
+    fi
     if [[ ${#saved[@]} -gt 0 ]]; then
         log "INFO" "Trust store: ${#saved[@]} certificate(s) imported by hand are not part of the system trust: ${saved[*]}"
         log "INFO" "Copies are kept in ${TRUST_SAVE_DIR}; every run puts them back after the OS rebuilds the store (delete a file there to stop that)"
@@ -3305,6 +3317,8 @@ upg_detect_current() {
     # --- services ------------------------------------------------------------
     systemctl is-active --quiet tomcat && log "INFO" "tomcat: running" || log "WARN" "tomcat: not running"
     systemctl is-active --quiet guacd  && log "INFO" "guacd: running"  || log "WARN" "guacd: not running"
+
+    [[ "${RUN_MODE}" == "analyze" ]] && return 0      # read-only: nothing is copied
 
     # Working copies of the files we must be able to re-apply after the RPM.
     UPG_WORK_DIR="/var/tmp/psmgw_upgrade_${TIMESTAMP}"
@@ -4621,14 +4635,29 @@ upg_start_services() {
 UPG_FAILED=0
 UPG_WARNED=0
 CATALINA_OUT_POS=""   # byte offset of catalina.out at the moment tomcat was started this run
+ANALYZING=false       # the checks run as a read-only analysis: findings also go to its report
+AN_SEP=$'\x1f'
+AN_PROBLEMS=()        # "FAIL<sep>what<sep>fix" | "WARN<sep>what<sep>fix"
 chk_ok()   { echo "  ${GREEN}[ OK ]${NC}   $1"; logf "OK" "CHECK: $1"; return 0; }
-chk_warn() { echo "  ${YELLOW}[WARN]${NC}   $1"; logf "WARN" "CHECK: $1"; UPG_WARNED=$((UPG_WARNED+1)); return 0; }
-chk_fail() { echo "  ${RED}[FAIL]${NC}   $1"; logf "ERROR" "CHECK: $1"; UPG_FAILED=$((UPG_FAILED+1)); return 0; }
+chk_warn() {
+    echo "  ${YELLOW}[WARN]${NC}   $1"; logf "WARN" "CHECK: $1"; UPG_WARNED=$((UPG_WARNED+1))
+    ${ANALYZING} && AN_PROBLEMS+=("WARN${AN_SEP}$1${AN_SEP}")
+    return 0
+}
+chk_fail() {
+    echo "  ${RED}[FAIL]${NC}   $1"; logf "ERROR" "CHECK: $1"; UPG_FAILED=$((UPG_FAILED+1))
+    ${ANALYZING} && AN_PROBLEMS+=("FAIL${AN_SEP}$1${AN_SEP}")
+    return 0
+}
 
 upg_verify() {
-    log "STEP" "========== PHASE V: verification =========="
     echo ""
-    echo "${CYAN}${BOLD}------------------- POST-UPGRADE CHECKS --------------------${NC}"
+    if ${ANALYZING}; then
+        echo "${CYAN}${BOLD}---------------------- HEALTH CHECKS -----------------------${NC}"
+    else
+        log "STEP" "========== PHASE V: verification =========="
+        echo "${CYAN}${BOLD}------------------- POST-UPGRADE CHECKS --------------------${NC}"
+    fi
 
     # 1. package version (VERSION-RELEASE on both sides, dots and dashes equalised)
     local now; now="$(rpm -q --qf '%{VERSION}-%{RELEASE}' CARKpsmgw 2>/dev/null || true)"
@@ -5171,7 +5200,8 @@ healthcheck_wait() {
 # recognised causes named on the console. Called whenever is-active says no.
 diag_service() {
     local svc="$1"
-    echo "${RED}${BOLD}--- ${svc} did not start - diagnostics ---${NC}"
+    if ${ANALYZING}; then echo "${RED}${BOLD}--- ${svc} is not running - diagnostics ---${NC}"
+    else echo "${RED}${BOLD}--- ${svc} did not start - diagnostics ---${NC}"; fi
     { echo "=== diag ${svc}: systemctl status ==="
       systemctl --no-pager -l status "${svc}" 2>&1 | head -15
       echo "=== diag ${svc}: journalctl -n 25 ==="
@@ -6993,6 +7023,14 @@ run_repair() {
     JAVA_REQ_MIN="${JAVA_MAJOR}"
     R_OPT_UNIT="${R_OPT_UNIT:-yes}"
     R_OPT_GUACD="${R_OPT_GUACD:-yes}";     R_OPT_WEBAPP="${R_OPT_WEBAPP:-yes}"
+    # The same read-only analysis as the Analyze mode, to see what is broken
+    # before choosing what to fix.
+    if [[ -z "${ANALYZE_FIRST}" ]] && { : </dev/tty; } 2>/dev/null; then
+        [[ "$(pf_choose "REPAIR - CARKpsmgw ${UPG_CUR_VER}" \
+              "Analyze first (read-only), then choose what to fix" \
+              "Go straight to the repair menu")" == "1" ]] && ANALYZE_FIRST="yes"
+    fi
+    [[ "${ANALYZE_FIRST}" == "yes" ]] && analyze_checks
     repair_fix_menu
     certs_collect              # nothing is asked unless a certificate switch was pre-set
     mode_defaults
@@ -7025,6 +7063,394 @@ run_certs() {
     upg_summary
     log "STEP" "========== PHASE 2: certificates =========="
     service_phase2
+}
+
+# =============================================================================
+# ANALYZE - read-only diagnosis
+#  Nothing on the server is changed: no service is stopped and no file is
+#  written apart from the log. The checks every other mode ends with run first,
+#  then the ones only a diagnosis needs. Each finding names its fix, and the
+#  report at the end lists what does not work.
+# =============================================================================
+ANALYZE_FIRST="${ANALYZE_FIRST:-}"    # Repair: run the analysis before the menu (yes/no, asked if empty)
+PSM_HOSTS="${PSM_HOSTS:-}"            # PSM servers to test from the gateway, space-separated
+
+an_head() { echo ""; echo "${CYAN}${BOLD}  ${1}${NC}"; }
+an_ok()   { printf '  %b[ OK ]%b   %s\n' "${GREEN}" "${NC}" "$1"; logf "OK"   "ANALYZE: $1"; return 0; }
+an_info() { printf '  %b[ -- ]%b   %s\n' "${CYAN}"  "${NC}" "$1"; logf "INFO" "ANALYZE: $1"; return 0; }
+an_warn() {   # <what> [<fix>]
+    printf '  %b[WARN]%b   %s\n' "${YELLOW}" "${NC}" "$1"; logf "WARN" "ANALYZE: $1"
+    AN_PROBLEMS+=("WARN${AN_SEP}$1${AN_SEP}${2:-}")
+    return 0
+}
+an_fail() {   # <what> [<fix>]
+    printf '  %b[FAIL]%b   %s\n' "${RED}" "${NC}" "$1"; logf "ERROR" "ANALYZE: $1"
+    AN_PROBLEMS+=("FAIL${AN_SEP}$1${AN_SEP}${2:-}")
+    return 0
+}
+
+# Expiry of a certificate as a finding.
+an_cert_expiry() {   # <pem> <label> <fix>
+    local d; d="$(openssl x509 -in "$1" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')"
+    if [[ -z "${d}" ]]; then
+        an_fail "$2 cannot be read as an X.509 certificate ($1)" "$3"
+    elif ! openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1; then
+        an_fail "$2 has EXPIRED (${d})" "$3"
+    elif ! openssl x509 -in "$1" -noout -checkend 2592000 >/dev/null 2>&1; then
+        an_warn "$2 expires within 30 days (${d})" "$3"
+    else
+        an_ok "$2 is valid until ${d}"
+    fi
+}
+
+tcp_open() {   # <host> <port>
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null
+}
+
+# What only a diagnosis looks at, on top of the final checks of every mode.
+analyze_extra() {
+    local s gport fwd ks kspass kt tmp c k f fqdn names n psm rc pc pk
+
+    an_head "Start at boot, guacd port, firewall"
+    for s in guacd tomcat; do
+        if systemctl is-enabled --quiet "${s}" 2>/dev/null; then
+            an_ok "${s} starts at boot"
+        else
+            an_warn "${s} is not enabled at boot - the gateway stays down after the server restarts" "systemctl enable ${s}"
+        fi
+    done
+    gport="$(conf_get "${GUACD_CONF}" bind_port)"; gport="${gport:-4822}"
+    if command -v ss >/dev/null 2>&1 && systemctl is-active --quiet guacd; then
+        if grep -q ":${gport}[[:space:]]" < <(ss -ltn 2>/dev/null); then
+            an_ok "guacd listens on ${gport}/tcp"
+        else
+            an_fail "guacd is active but nothing listens on ${gport}/tcp (bind_port of guacd.conf)" "journalctl -u guacd -n 50 --no-pager; then systemctl restart guacd"
+        fi
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+        fwd="$(firewall-cmd --list-forward-ports 2>/dev/null || true)"
+        if grep -q "port=${PUBLIC_PORT}:proto=tcp:toport=${CONNECTOR_PORT}" <<<"${fwd}"; then
+            an_ok "firewalld forwards ${PUBLIC_PORT} -> ${CONNECTOR_PORT}"
+        else
+            an_warn "No firewalld forward ${PUBLIC_PORT} -> ${CONNECTOR_PORT} (PVWA expects the gateway on ${PUBLIC_PORT})" \
+                    "firewall-cmd --permanent --add-forward-port=port=${PUBLIC_PORT}:proto=tcp:toport=${CONNECTOR_PORT} && firewall-cmd --permanent --add-port=${PUBLIC_PORT}/tcp && firewall-cmd --reload"
+        fi
+    else
+        an_info "firewalld is not running - ${PUBLIC_PORT}/tcp has to reach ${CONNECTOR_PORT} some other way (load balancer, iptables)"
+    fi
+
+    an_head "Gateway certificate (Tomcat keystore)"
+    ks="${KEYSTORE}"; kspass="${UPG_KEYSTORE_PASS}"; kt="$(kt_of "${JAVA_HOME_DIR}")"; tmp="$(mktemp -d)"
+    fqdn="${GW_FQDN:-$(hostname -f 2>/dev/null || hostname)}"
+    if [[ -n "${ks}" && -f "${ks}" && -n "${kspass}" && -x "${kt}" ]]; then
+        export _KSCHK="${kspass}"
+        "${kt}" -list -rfc -keystore "${ks}" -storepass:env _KSCHK 2>/dev/null \
+            | awk '/-----BEGIN CERTIFICATE-----/{f=1} f{print} /-----END CERTIFICATE-----/{exit}' > "${tmp}/ks.pem"
+        unset _KSCHK
+    fi
+    if [[ -s "${tmp}/ks.pem" ]]; then
+        an_info "In the keystore: $(cert_desc "${tmp}/ks.pem")"
+        an_cert_expiry "${tmp}/ks.pem" "The gateway certificate" "Certificates mode -> Replace the gateway certificate"
+        names="$(cert_san "${tmp}/ks.pem")"
+        if cert_matches_host "${tmp}/ks.pem" "${fqdn}"; then
+            an_ok "The gateway certificate is issued for this host (${fqdn})"
+        else
+            an_warn "The gateway certificate is not issued for ${fqdn} (it covers: ${names:-no SAN entries})" \
+                    "PVWA has to address the gateway by a name the certificate covers; otherwise reissue it: Certificates mode -> Replace the gateway certificate"
+        fi
+        echo | timeout 10 openssl s_client -connect "127.0.0.1:${CONNECTOR_PORT}" 2>/dev/null \
+            | openssl x509 -out "${tmp}/served.pem" 2>/dev/null
+        if [[ -s "${tmp}/served.pem" ]]; then
+            if [[ "$(cert_fp "${tmp}/served.pem")" == "$(cert_fp "${tmp}/ks.pem")" ]]; then
+                an_ok "Tomcat serves the certificate of the keystore on ${CONNECTOR_PORT}"
+            else
+                an_warn "Tomcat serves another certificate than the keystore holds - the keystore changed after Tomcat started" "systemctl restart tomcat"
+            fi
+        fi
+    else
+        an_info "The certificate inside the keystore could not be read - see the keystore checks above"
+    fi
+
+    an_head "guacd certificate and key"
+    if [[ "${INTERNAL_COMM}" == "TLS" ]]; then
+        c="$(conf_get "${GUACD_CONF}" server_certificate)"; k="$(conf_get "${GUACD_CONF}" server_key)"
+        if [[ -z "${c}" || -z "${k}" ]]; then
+            an_fail "guacd.conf names no certificate or key although InternalCommunicationType=TLS" \
+                    "Repair -> Re-apply guacd.conf and cert permissions, or Certificates mode -> Replace the gateway certificate"
+        elif [[ ! -f "${c}" || ! -f "${k}" ]]; then
+            an_fail "guacd.conf points at a file that does not exist: $( [[ -f "${c}" ]] || echo "${c} " )$( [[ -f "${k}" ]] || echo "${k}" )" \
+                    "Certificates mode -> Replace the gateway certificate (it writes both files)"
+        else
+            for f in "${c}" "${k}"; do
+                rc=0; user_can_read psmgwuser "${f}" || rc=$?
+                if [[ ${rc} -eq 0 ]]; then
+                    an_ok "psmgwuser can read ${f}"
+                elif [[ ${rc} -eq 1 ]]; then
+                    an_fail "psmgwuser cannot read ${f} (owner $(stat -c '%U:%G, mode %a' "${f}" 2>/dev/null)) - guacd cannot offer TLS" \
+                            "Repair -> Re-apply guacd.conf and cert permissions (by hand: chown psmgwuser:psmgwuser ${f} && chmod 640 ${f}, and search permission on $(dirname "${f}"))"
+                fi
+            done
+            pc="$(openssl x509 -in "${c}" -noout -pubkey 2>/dev/null)"
+            pk="$(openssl pkey -in "${k}" -pubout -passin pass: 2>/dev/null)"
+            if [[ -z "${pc}" ]]; then
+                an_fail "The guacd certificate file ${c} holds no X.509 certificate in PEM form - guacd cannot offer TLS" \
+                        "Certificates mode -> Replace the gateway certificate (it writes the certificate and the key)"
+            elif [[ -z "${pk}" ]]; then
+                an_fail "The guacd key file ${k} holds no private key guacd can use (unencrypted PEM is expected)" \
+                        "Certificates mode -> Replace the gateway certificate (it writes the certificate and the key)"
+            else
+                if [[ "${pc}" == "${pk}" ]]; then
+                    an_ok "The guacd key belongs to the guacd certificate"
+                else
+                    an_fail "The guacd key does not belong to the guacd certificate (${c} / ${k})" \
+                            "Certificates mode -> Replace the gateway certificate (it writes the certificate and the key)"
+                fi
+                an_cert_expiry "${c}" "The guacd certificate" "Certificates mode -> Replace the gateway certificate"
+            fi
+        fi
+    else
+        an_info "InternalCommunicationType=${INTERNAL_COMM}: the webapp talks to guacd without TLS"
+    fi
+
+    an_head "Names and reachability"
+    if getent hosts "${fqdn}" >/dev/null 2>&1; then
+        an_ok "This host resolves its own name (${fqdn})"
+    else
+        an_warn "This host cannot resolve its own name ${fqdn}" "add the name to DNS or to /etc/hosts"
+    fi
+    if url_host_port "${UPG_PSMGW_ENDPOINT}"; then
+        if getent hosts "${URL_HOST}" >/dev/null 2>&1; then
+            an_ok "PVWA ${URL_HOST} resolves to $(getent hosts "${URL_HOST}" | awk '{print $1; exit}')"
+            if tcp_open "${URL_HOST}" "${URL_PORT}"; then
+                an_ok "PVWA ${URL_HOST}:${URL_PORT} is reachable from the gateway"
+            else
+                an_fail "PVWA ${URL_HOST}:${URL_PORT} is not reachable from the gateway - JWT validation cannot work" \
+                        "allow ${URL_PORT}/tcp from this host to PVWA on the firewalls in between"
+            fi
+        else
+            an_fail "The PVWA name ${URL_HOST} does not resolve on the gateway - JWT validation cannot work" \
+                    "check /etc/resolv.conf and the DNS record, or add the name to /etc/hosts"
+        fi
+    fi
+    psm="${PSM_HOSTS}"
+    if [[ -z "${psm}" ]] && { : </dev/tty; } 2>/dev/null; then
+        printf '%b' "${YELLOW}  PSM servers to test from this gateway, space-separated (Enter = skip): ${NC}"
+        read -r psm </dev/tty || psm=""
+    fi
+    if [[ -z "${psm}" ]]; then
+        an_info "PSM servers were not tested (answer the question, or set PSM_HOSTS=\"psm1 psm2\")"
+    fi
+    for n in ${psm}; do
+        if ! getent hosts "${n}" >/dev/null 2>&1; then
+            an_fail "PSM ${n} does not resolve on the gateway" "check DNS, or add the name to /etc/hosts"
+        elif tcp_open "${n}" 3389; then
+            an_ok "PSM ${n}: 3389/tcp is reachable"
+        else
+            an_fail "PSM ${n}: 3389/tcp is not reachable from the gateway - sessions cannot be opened through it" \
+                    "allow 3389/tcp from this host to the PSM on the firewalls in between"
+        fi
+    done
+
+    an_head "Trust store, clock, SELinux, logs"
+    if [[ "${UPG_JAVA_CUR_CACERTS_REAL}" == /etc/pki/ca-trust/extracted/* || "${TRUST_INVENTORY}" == "yes" ]] \
+       && [[ "${TRUST_INVENTORY}" != "no" && -x "${kt}" && -f "${CACERTS}" ]]; then
+        export _CACP="${CACERTS_PASS_NEW}"
+        if store_dump "${kt}" "${CACERTS}" _CACP "${tmp}/store"; then
+            TRUST_DRYRUN=true; TRUST_UNSAVED=()
+            trust_inventory "${kt}" "${tmp}/store"
+            TRUST_DRYRUN=false
+            if [[ ${#TRUST_UNSAVED[@]} -gt 0 ]]; then
+                an_warn "${#TRUST_UNSAVED[@]} hand-imported certificate(s) have no saved copy and disappear when the OS rebuilds the trust store: ${TRUST_UNSAVED[*]}" \
+                        "run this script once in any other mode: it saves copies in ${TRUST_SAVE_DIR} and puts them back on every run"
+            else
+                an_ok "Every hand-imported certificate of the trust store has a saved copy in ${TRUST_SAVE_DIR}"
+            fi
+        fi
+        unset _CACP
+    else
+        an_info "The JVM trust store (${CACERTS:-?}) is not regenerated by the OS on this host"
+    fi
+    if command -v timedatectl >/dev/null 2>&1; then
+        case "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" in
+            yes) an_ok "The clock is NTP-synchronised (PVWA tokens are time-limited)" ;;
+            no)  an_warn "The clock is NOT NTP-synchronised - a drifting clock makes valid PVWA tokens fail" "systemctl enable --now chronyd && chronyc tracking" ;;
+        esac
+    fi
+    if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]] && command -v ausearch >/dev/null 2>&1; then
+        n="$(ausearch -m avc -ts today 2>/dev/null | grep -cE 'comm="(java|guacd|tomcat)' || true)"
+        if [[ "${n}" =~ ^[0-9]+$ && "${n}" -gt 0 ]]; then
+            an_warn "SELinux denied ${n} action(s) of tomcat or guacd today" "ausearch -m avc -ts today | audit2why"
+        else
+            an_ok "No SELinux denials for tomcat or guacd today"
+        fi
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+        n="$(journalctl -u guacd --since "1 hour ago" -p err --no-pager -q 2>/dev/null | wc -l)"
+        if [[ "${n}" =~ ^[0-9]+$ && "${n}" -gt 0 ]]; then
+            an_warn "guacd logged ${n} error line(s) in the last hour" "journalctl -u guacd --since '1 hour ago' -p err --no-pager"
+        else
+            an_ok "No guacd errors in the journal of the last hour"
+        fi
+    fi
+    rm -rf "${tmp}"
+    return 0
+}
+
+# A fix for the findings of the final checks: those carry none of their own.
+an_hint() {   # <finding>
+    local lg="${CATALINA_HOME}/logs/catalina.out"
+    case "$1" in
+        "CARKpsmgw is not installed"*)       echo "run the Fresh install mode" ;;
+        "guacd service is NOT active"*)      echo "systemctl start guacd; if it stops again: journalctl -u guacd -n 50 --no-pager" ;;
+        "tomcat service is NOT active"*)     echo "systemctl start tomcat; if it stops again: journalctl -u tomcat -n 50 --no-pager and tail -100 ${lg}" ;;
+        "guac.war is missing"*)              echo "Repair mode -> Reinstall CARKpsmgw (the RPM of the installed version has to be in the folder)" ;;
+        "guac.war present but not yet"*)     echo "run the analysis again in a minute; if it stays: Repair mode -> Clear the exploded webapp" ;;
+        "Keystore does NOT open"*)           echo "Repair mode -> Rebuild the SSL connector (it asks for the password), or Certificates mode -> Replace the gateway certificate" ;;
+        "Keystore not found"*)               echo "Certificates mode -> Replace the gateway certificate (it builds the keystore)" ;;
+        "Nothing is listening on port"*)     echo "tail -100 ${lg} - why the connector did not start is written there" ;;
+        "Health check "*)                    echo "tail -100 ${lg}; if the webapp did not deploy: Repair mode -> Clear the exploded webapp" ;;
+        "No JAVA_HOME in tomcat.service"*)   echo "Repair mode -> Recreate/refresh tomcat.service" ;;
+        "EndPointAddress is not set"*)       echo "Certificates mode -> Change the PVWA address" ;;
+        "PVWA ("*"responded with HTTP"*)     echo "open the address from another host; to change it: Certificates mode -> Change the PVWA address" ;;
+        "webapp_guacd_cert"*)                echo "Certificates mode -> Replace the gateway certificate" ;;
+        "jwt_endpoint_cert"*)                echo "Certificates mode -> Replace the PVWA certificate (CA that signed PVWA)" ;;
+        "jwt_chain_ca"*)                     echo "Certificates mode -> Replace the root CA certificate" ;;
+        "jwt_intermediate_ca"*)              echo "Certificates mode -> Replace the intermediate CA certificate" ;;
+        "guacd serves a certificate other"*) echo "systemctl restart guacd" ;;
+        "The JVM does NOT trust the certificate guacd serves"*) echo "Repair mode with nothing selected: every run puts webapp_guacd_cert back before the start" ;;
+        "The JVM does NOT trust "*"JWT validation"*) echo "Certificates mode -> Replace the PVWA certificate (CA that signed PVWA): give it the CA file of that issuer" ;;
+        "The PVWA certificate is not issued for"*)   echo "Certificates mode -> Change the PVWA address (use a name the certificate covers)" ;;
+        "guacd does not answer TLS"*)        echo "journalctl -u guacd -n 50 --no-pager; the guacd certificate and key checks name the usual cause" ;;
+        "InternalCommunicationType=TLS but guacd.conf has no"*) echo "Repair mode -> Re-apply guacd.conf and cert permissions" ;;
+        "InternalCommunicationType="*"but guacd.conf enables"*) echo "set InternalCommunicationType=TLS in psmgw.conf, then restart tomcat" ;;
+        "catalina.out:"*)                    echo "grep -nE 'SEVERE|Exception' ${lg} | tail -20" ;;
+        "PSM CA "*|"TargetCommunicationType=TLS but no PSM CA"*) echo "Certificates mode -> Replace or add a PSM CA certificate" ;;
+    esac
+    return 0
+}
+
+# Which service a failed check belongs to, and whether it names a cause or only
+# what the cause leads to. "Nothing listens on 8443" beside "the keystore cannot
+# be read" is one problem, not two: it is listed under the cause.
+an_role() {   # <finding> -> tomcat:cause | tomcat:effect | guacd:cause | guacd:effect | ""
+    case "$1" in
+        "tomcat service is NOT active"*|*"Tomcat cannot serve TLS"*|"Keystore not found"*|"guac.war is missing"*|\
+        "JAVA_HOME="*"has no executable"*|"Tomcat "*" needs Java "*)
+            echo "tomcat:cause" ;;
+        "Nothing is listening on port"*|"Health check "*|"Could not read the TLS certificate from the connector"*)
+            echo "tomcat:effect" ;;
+        "guacd service is NOT active"*|"psmgwuser cannot read"*|"guacd.conf points at"*|"guacd.conf names no"*|\
+        "The guacd certificate file"*|"The guacd key"*|"InternalCommunicationType=TLS but guacd.conf has no"*)
+            echo "guacd:cause" ;;
+        "guacd does not answer TLS"*|"guacd is active but nothing listens"*)
+            echo "guacd:effect" ;;
+    esac
+    return 0
+}
+
+analyze_report() {
+    local p kind rest what fix role i=0 col
+    local causes=() effects=() warns=() has_tomcat=false has_guacd=false
+    for p in ${AN_PROBLEMS[@]+"${AN_PROBLEMS[@]}"}; do
+        [[ "${p%%"${AN_SEP}"*}" == "FAIL" ]] || continue
+        rest="${p#*"${AN_SEP}"}"
+        case "$(an_role "${rest%%"${AN_SEP}"*}")" in
+            tomcat:cause) has_tomcat=true ;;
+            guacd:cause)  has_guacd=true ;;
+        esac
+    done
+    for p in ${AN_PROBLEMS[@]+"${AN_PROBLEMS[@]}"}; do
+        kind="${p%%"${AN_SEP}"*}"; rest="${p#*"${AN_SEP}"}"; what="${rest%%"${AN_SEP}"*}"
+        role="$(an_role "${what}")"
+        if [[ "${role}" == "tomcat:effect" ]] && ${has_tomcat}; then effects+=("${p}")
+        elif [[ "${role}" == "guacd:effect" ]] && ${has_guacd}; then effects+=("${p}")
+        elif [[ "${kind}" == "FAIL" ]]; then causes+=("${p}")
+        else warns+=("${p}"); fi
+    done
+
+    echo ""
+    if [[ $(( ${#causes[@]} + ${#effects[@]} + ${#warns[@]} )) -eq 0 ]]; then
+        echo "${GREEN}${BOLD}============================================================${NC}"
+        echo "${GREEN}${BOLD}  ANALYSIS: no problem found${NC}"
+        echo "${GREEN}${BOLD}============================================================${NC}"
+    else
+        col="${YELLOW}"; [[ ${#causes[@]} -gt 0 ]] && col="${RED}"
+        echo "${col}${BOLD}============================================================${NC}"
+        echo "${col}${BOLD}  ANALYSIS: ${#causes[@]} problem(s) to fix, ${#warns[@]} warning(s)${NC}"
+        echo "${col}${BOLD}============================================================${NC}"
+        if [[ ${#causes[@]} -gt 0 ]]; then
+            echo "${BOLD}  Fix these:${NC}"
+            for p in "${causes[@]}"; do
+                rest="${p#*"${AN_SEP}"}"; what="${rest%%"${AN_SEP}"*}"; fix="${rest#*"${AN_SEP}"}"
+                [[ -n "${fix}" ]] || fix="$(an_hint "${what}")"
+                i=$((i+1))
+                printf '  %b%2d. [FAIL]%b %s\n' "${RED}" "${i}" "${NC}" "${what}"
+                [[ -n "${fix}" ]] && printf '      Fix: %s\n' "${fix}"
+            done
+        fi
+        if [[ ${#effects[@]} -gt 0 ]]; then
+            echo ""
+            echo "${BOLD}  These follow from the problems above and should clear with them:${NC}"
+            for p in "${effects[@]}"; do
+                rest="${p#*"${AN_SEP}"}"; what="${rest%%"${AN_SEP}"*}"
+                printf '      - %s\n' "${what}"
+            done
+        fi
+        if [[ ${#warns[@]} -gt 0 ]]; then
+            echo ""
+            echo "${BOLD}  Warnings (the gateway works with them):${NC}"
+            for p in "${warns[@]}"; do
+                rest="${p#*"${AN_SEP}"}"; what="${rest%%"${AN_SEP}"*}"; fix="${rest#*"${AN_SEP}"}"
+                [[ -n "${fix}" ]] || fix="$(an_hint "${what}")"
+                i=$((i+1))
+                printf '  %b%2d. [WARN]%b %s\n' "${YELLOW}" "${i}" "${NC}" "${what}"
+                [[ -n "${fix}" ]] && printf '      Fix: %s\n' "${fix}"
+            done
+        fi
+    fi
+    echo ""
+    echo "  The analysis changed nothing on this server. Log: ${LOG_FILE}"
+    echo ""
+    logf "INFO" "ANALYZE: ${#causes[@]} problem(s) to fix, ${#effects[@]} that follow from them, ${#warns[@]} warning(s)"
+    return 0
+}
+
+# The whole analysis. Used by the Analyze mode and, on request, at the start of
+# Repair: the variables the other modes rely on are put back afterwards.
+analyze_checks() {
+    local s_home="${JAVA_HOME_DIR}" s_bin="${JAVA_BIN}" s_ca="${CACERTS}" s_new="${UPG_NEW_VER}"
+    local s_hc="${HEALTHCHECK_TIMEOUT}" s_pw="${CACERTS_PASS_NEW}" s
+    ANALYZING=true; AN_PROBLEMS=(); UPG_FAILED=0; UPG_WARNED=0
+    UPG_NEW_VER="${UPG_CUR_VER}"
+    if [[ -n "${UPG_JAVA_CUR_HOME}" ]]; then
+        JAVA_HOME_DIR="${UPG_JAVA_CUR_HOME}"; JAVA_BIN="${UPG_JAVA_CUR_HOME}/bin/java"
+        CACERTS="${UPG_JAVA_CUR_CACERTS}"; CACERTS_PASS_NEW="${CACERTS_PASS}"
+    fi
+    HEALTHCHECK_TIMEOUT=10            # a diagnosis does not wait for a deployment to finish
+
+    upg_verify
+    for s in guacd tomcat; do
+        systemctl is-active --quiet "${s}" || diag_service "${s}"
+    done
+    analyze_extra
+    analyze_report
+
+    ANALYZING=false; UPG_FAILED=0; UPG_WARNED=0
+    JAVA_HOME_DIR="${s_home}"; JAVA_BIN="${s_bin}"; CACERTS="${s_ca}"; UPG_NEW_VER="${s_new}"
+    HEALTHCHECK_TIMEOUT="${s_hc}"; CACERTS_PASS_NEW="${s_pw}"
+    return 0
+}
+
+# --- Mode 6: analyze ------------------------------------------------------------
+run_analyze() {
+    log "STEP" "========== ANALYZE: read-only, nothing on this server is changed =========="
+    upg_detect_current
+    analyze_checks
+    local p
+    for p in ${AN_PROBLEMS[@]+"${AN_PROBLEMS[@]}"}; do
+        [[ "${p%%"${AN_SEP}"*}" == "FAIL" && "${PROD_FAIL_ON_CHECK}" == "yes" ]] && exit 1
+    done
+    return 0
 }
 
 # =============================================================================
@@ -7120,27 +7546,44 @@ select_mode() {
     [[ -n "${installed}" ]] \
         && echo "${CYAN}${BOLD}  CARKpsmgw ${cur} is installed on this host.${NC}" \
         || echo "${CYAN}${BOLD}  CARKpsmgw is not installed on this host.${NC}"
+    # A mode pre-set in the environment skips the menu: RUN_MODE=analyze ./MasterGW.sh
+    if [[ -n "${RUN_MODE}" ]]; then
+        case "${RUN_MODE}" in
+            install)
+                if [[ -n "${installed}" ]]; then
+                    echo "${RED}A fresh install overwrites the current configuration.${NC}"
+                    confirm "Are you sure?" || { log "INFO" "Cancelled"; exit 0; }
+                fi ;;
+            upgrade|update|repair|certs|analyze)
+                [[ -n "${installed}" ]] || die "RUN_MODE=${RUN_MODE}: CARKpsmgw is not installed on this host" ;;
+            *)  die "RUN_MODE=${RUN_MODE} is not a mode (install, upgrade, update, repair, certs, analyze)" ;;
+        esac
+        log "INFO" "Mode: ${RUN_MODE} (pre-set in the environment)"
+        return 0
+    fi
     echo "    1) Fresh install"
     echo "    2) Upgrade the existing HTML5GW"
     echo "    3) Update Tomcat / Java (the gateway version stays)"
     echo "    4) Repair (close the obvious failure points)"
     echo "    5) Certificates (replace or add a certificate, change the PVWA address)"
-    echo "    6) Exit"
+    echo "    6) Analyze (read-only: what does not work and how to fix it)"
+    echo "    7) Exit"
     local c=""
     while true; do
-        printf '%b' "${YELLOW}Choose 1-6: ${NC}"
-        read -r c </dev/tty || c=""
+        printf '%b' "${YELLOW}Choose 1-7: ${NC}"
+        { read -r c </dev/tty; } 2>/dev/null || die "No terminal to choose the mode on - pre-set it, e.g. RUN_MODE=analyze"
         case "${c}" in
             1) if [[ -n "${installed}" ]]; then
                    echo "${RED}A fresh install overwrites the current configuration.${NC}"
                    confirm "Are you sure?" || continue
                fi
                RUN_MODE="install"; break ;;
-            2|3|4|5)
+            2|3|4|5|6)
                [[ -n "${installed}" ]] || { echo "${RED}CARKpsmgw is not installed - use option 1.${NC}"; continue; }
-               case "${c}" in 2) RUN_MODE="upgrade" ;; 3) RUN_MODE="update" ;; 4) RUN_MODE="repair" ;; 5) RUN_MODE="certs" ;; esac
+               case "${c}" in 2) RUN_MODE="upgrade" ;; 3) RUN_MODE="update" ;; 4) RUN_MODE="repair" ;;
+                              5) RUN_MODE="certs" ;;   6) RUN_MODE="analyze" ;; esac
                break ;;
-            6) log "INFO" "Exit by user"; exit 0 ;;
+            7) log "INFO" "Exit by user"; exit 0 ;;
             *) echo "${RED}Invalid choice${NC}" ;;
         esac
     done
@@ -7160,6 +7603,7 @@ main() {
         update)  run_update ;;
         repair)  run_repair ;;
         certs)   run_certs ;;
+        analyze) run_analyze ;;
     esac
 }
 
