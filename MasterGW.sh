@@ -3,7 +3,7 @@
 #  CyberArk PSM HTML5 Gateway (HTML5GW) - Automated RPM Installer / Upgrader
 # -----------------------------------------------------------------------------
 #  Author   : Max Karpenko
-#  Version  : 4.6.0 (2026-11-17)
+#  Version  : 4.7.0 (2026-12-18)
 #  Tested on: Rocky Linux 9.6  |  CARKpsmgw 14.6.x - 15.2.x
 #  License  : MIT. Provided "as-is", without warranty. Test before production use.
 #
@@ -81,7 +81,7 @@ PSM_CA_FILE="${PSM_CA_FILE:-}"                  # CA that signed the PSM certifi
 # =============================================================================
 # GLOBALS (populated at runtime)
 # =============================================================================
-SCRIPT_VERSION="4.6.0"
+SCRIPT_VERSION="4.7.0"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 LOG_FILE="/var/log/cyberark_html5gw_install_${TIMESTAMP}.log"
 
