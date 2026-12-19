@@ -50,5 +50,5 @@ The log goes to `/var/log/cyberark_html5gw_install_<timestamp>.log`.
 ## Notes
 
 - The steps follow the CyberArk PAM Self-Hosted documentation: *Install PSM HTML5 Gateway using an RPM package* and *Upgrade the HTML5 Gateway*.
-- Test in a lab before production. Provided as-is, without warranty.
+- Test in a lab before production. Provided as-is, without warranty. License: MIT, see [LICENSE](LICENSE).
 - Not affiliated with or endorsed by CyberArk.

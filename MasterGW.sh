@@ -5,7 +5,7 @@
 #  Author   : Max Karpenko
 #  Version  : 4.6.0 (2026-11-17)
 #  Tested on: Rocky Linux 9.6  |  CARKpsmgw 14.6.x - 15.2.x
-#  License  : Provided "as-is", without warranty. Test before production use.
+#  License  : MIT. Provided "as-is", without warranty. Test before production use.
 #
 #  Purpose  : Interactive / unattended INSTALLATION, UPGRADE and REPAIR of the
 #             CyberArk PSM HTML5 Gateway from the official RPM distribution.
