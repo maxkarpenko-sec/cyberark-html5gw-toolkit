@@ -2936,10 +2936,74 @@ trust_apply() {
     return 0
 }
 
+# Host and port of an https URL -> URL_HOST / URL_PORT. Fails for anything else.
+URL_HOST=""; URL_PORT=""
+url_host_port() {
+    URL_HOST=""; URL_PORT=""
+    [[ "$1" =~ ^https://([^/:]+)(:([0-9]+))? ]] || return 1
+    URL_HOST="${BASH_REMATCH[1]}"; URL_PORT="${BASH_REMATCH[3]:-443}"
+    return 0
+}
+
+# Is a certificate issued for <host> (a DNS name or an IP address)? OpenSSL
+# applies the rules of a TLS client: the SAN entries, wildcards included.
+cert_matches_host() {   # <pem> <host>
+    local opt="-checkhost"
+    [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$2" == *:* ]] && opt="-checkip"
+    openssl x509 -in "$1" -noout "${opt}" "$2" 2>/dev/null | grep -q 'does match certificate'
+}
+
+# The names a certificate is issued for, on one line.
+cert_san() {
+    openssl x509 -in "$1" -noout -text 2>/dev/null \
+        | awk '/Subject Alternative Name/{getline; gsub(/^[[:space:]]+/, ""); print; exit}'
+}
+
+# Append every certificate of <file> (PEM, bundle or DER) to <out> as PEM.
+pem_append() {   # <file> <out> <scratch dir>
+    local parts=()
+    mapfile -t parts < <(cert_split "$1" "$3")
+    [[ ${#parts[@]} -gt 0 ]] && cat "${parts[@]}" >> "$2"
+    return 0
+}
+
+# Does a trust store accept what PVWA serves at <url>? The chain is verified
+# against the CONTENT of the store (<bundle>: every certificate in it, so a CA
+# under any alias or from the system anchors counts) and the certificate
+# against the host name of the URL. Java refuses a certificate that chains
+# correctly but is issued for another name, and "openssl verify" alone does not
+# look at names.
+#   0 trusted and issued for the name | 1 chain not trusted | 2 another name
+#   3 no certificate could be read    | 4 not an https URL
+# Sets PVWA_HOST, PVWA_PORT, PVWA_LEAF (description), PVWA_ISSUER, PVWA_SAN.
+PVWA_HOST=""; PVWA_PORT=""; PVWA_LEAF=""; PVWA_ISSUER=""; PVWA_SAN=""
+pvwa_trust_probe() {   # <bundle.pem> <url>
+    local bundle="$1" tmp pv=() untr=() rc=0
+    PVWA_HOST=""; PVWA_PORT=""; PVWA_LEAF=""; PVWA_ISSUER=""; PVWA_SAN=""
+    url_host_port "$2" || return 4
+    PVWA_HOST="${URL_HOST}"; PVWA_PORT="${URL_PORT}"
+    tmp="$(mktemp -d)"
+    echo | timeout 15 openssl s_client -connect "${PVWA_HOST}:${PVWA_PORT}" -servername "${PVWA_HOST}" -showcerts \
+        > "${tmp}/pvwa.txt" 2>/dev/null
+    mapfile -t pv < <(cert_split "${tmp}/pvwa.txt" "${tmp}/pv")
+    if [[ ${#pv[@]} -eq 0 ]]; then rm -rf "${tmp}"; return 3; fi
+    PVWA_LEAF="$(cert_desc "${pv[0]}")"
+    PVWA_ISSUER="$(openssl x509 -in "${pv[0]}" -noout -issuer 2>/dev/null | sed -E 's/^issuer= ?//')"
+    PVWA_SAN="$(cert_san "${pv[0]}")"
+    if [[ ${#pv[@]} -gt 1 ]]; then cat "${pv[@]:1}" > "${tmp}/pv-chain.pem"; untr=(-untrusted "${tmp}/pv-chain.pem"); fi
+    if ! openssl verify -partial_chain -CAfile "${bundle}" "${untr[@]}" "${pv[0]}" >>"${LOG_FILE}" 2>&1; then
+        rc=1
+    elif ! cert_matches_host "${pv[0]}" "${PVWA_HOST}"; then
+        rc=2
+    fi
+    rm -rf "${tmp}"
+    return ${rc}
+}
+
 # Final checks of what Tomcat's JVM really trusts - by content, so a CA that
 # came in under another alias (or from the system anchors) counts.
 trust_verify() {
-    local kt tmp bundle a gc served port ep host pv=() cnt=0
+    local kt tmp bundle a gc served port ep cnt=0
     kt="$(kt_of "${JAVA_HOME_DIR}")"
     if [[ ! -x "${kt}" || ! -f "${CACERTS}" ]]; then chk_warn "JVM trust store not readable - trust checks skipped"; return 0; fi
     cacerts_password "${kt}" "${CACERTS}" CACERTS_PASS_NEW "JVM trust store" \
@@ -2989,23 +3053,18 @@ trust_verify() {
     fi
 
     # Tomcat's JVM -> PVWA (JWT validation): the chain PVWA serves must verify
+    # against the store, and the certificate must be issued for the name that
+    # EndPointAddress uses.
     ep="${UPG_PSMGW_ENDPOINT:-${PVWA_ADDRESS}}"
-    if [[ "${ep}" =~ ^https://([^/:]+)(:([0-9]+))? ]]; then
-        host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[3]:-443}"
-        echo | timeout 15 openssl s_client -connect "${host}:${port}" -servername "${host}" -showcerts \
-            > "${tmp}/pvwa.txt" 2>/dev/null
-        mapfile -t pv < <(cert_split "${tmp}/pvwa.txt" "${tmp}/pv")
-        if [[ ${#pv[@]} -eq 0 ]]; then
-            chk_warn "Could not read the certificate chain of ${host}:${port}"
-        else
-            local untr=()
-            if [[ ${#pv[@]} -gt 1 ]]; then cat "${pv[@]:1}" > "${tmp}/pv-chain.pem"; untr=(-untrusted "${tmp}/pv-chain.pem"); fi
-            if openssl verify -partial_chain -CAfile "${bundle}" "${untr[@]}" "${pv[0]}" >>"${LOG_FILE}" 2>&1; then
-                chk_ok "The JVM trusts the PVWA chain of ${host}:${port} (JWT validation)"
-            else
-                chk_fail "The JVM does NOT trust ${host}:${port} - JWT validation fails with PKIX; import the CA that signed PVWA (Certificates mode)"
-            fi
-        fi
+    if [[ -n "${ep}" ]]; then
+        local prc=0
+        pvwa_trust_probe "${bundle}" "${ep}" || prc=$?
+        case "${prc}" in
+            0) chk_ok "The JVM trusts the PVWA chain of ${PVWA_HOST}:${PVWA_PORT} and the certificate is issued for that name (JWT validation)" ;;
+            1) chk_fail "The JVM does NOT trust ${PVWA_HOST}:${PVWA_PORT} - JWT validation fails with PKIX; import the CA that signed the PVWA certificate (issuer: ${PVWA_ISSUER:-?}) - Certificates mode" ;;
+            2) chk_fail "The PVWA certificate is not issued for ${PVWA_HOST} (it covers: ${PVWA_SAN:-no SAN entries}) - Java rejects it although the chain is trusted; use a name from the certificate in EndPointAddress (Certificates mode) or reissue the certificate" ;;
+            3) chk_warn "Could not read the certificate chain of ${PVWA_HOST}:${PVWA_PORT}" ;;
+        esac
     fi
 
     # guacd -> PSM over TLS: the PSM CA links in OPENSSLDIR/certs
@@ -5546,6 +5605,90 @@ pf_state_upgrade() {
 }
 
 # ------------------------------------------------ configuration and certs --
+# Is the chain PVWA serves right now accepted by the trust store Tomcat runs
+# with - as it is, or once this run has imported its certificates?
+#   0 trusted | 1 not yet, this run fixes it | 2 unresolved (a STOP is recorded)
+#   3 could not be tested (no address, PVWA silent, store unreadable)
+# Expects _PFCA (password of the current store) in the environment.
+pf_pvwa_trust() {
+    local kt tmp bundle plus rc=0 prc=0 f c p n=0
+    [[ -n "${UPG_PSMGW_ENDPOINT}" ]] || return 3
+    kt="$(kt_of "${UPG_JAVA_CUR_HOME}")"
+    tmp="$(mktemp -d)"; bundle="${tmp}/store.pem"; plus="${tmp}/plus.pem"
+    if ! store_dump "${kt}" "${UPG_JAVA_CUR_CACERTS}" _PFCA "${tmp}/st"; then
+        rm -rf "${tmp}"
+        pf_info "The current trust store could not be listed - PVWA trust is tested in the final checks"
+        return 3
+    fi
+    cat "${tmp}"/st/*.pem > "${bundle}" 2>/dev/null
+    pvwa_trust_probe "${bundle}" "${UPG_PSMGW_ENDPOINT}" || rc=$?
+
+    if [[ ${rc} -eq 1 ]]; then
+        # Not trusted as the store is now. Will the files of this run, or the
+        # saved copies that are put back before the start, change that?
+        cp "${bundle}" "${plus}"
+        for f in "${CERT_PVWA_CA}" "${CERT_ROOT_CA}" "${CERT_INT_CA}" "${TRUST_SAVE_DIR}"/*.pem; do
+            [[ -n "${f}" && -s "${f}" ]] || continue
+            n=$((n+1)); pem_append "${f}" "${plus}" "${tmp}/x${n}"
+        done
+        prc=0; pvwa_trust_probe "${plus}" "${UPG_PSMGW_ENDPOINT}" || prc=$?
+        if [[ ${prc} -eq 0 || ${prc} -eq 2 ]]; then
+            pf_warn "The trust store as it is now does NOT accept the chain ${PVWA_HOST}:${PVWA_PORT} serves; the certificates this run imports or puts back make it accepted"
+            [[ ${prc} -eq 2 ]] && rc=2 || { rm -rf "${tmp}"; return 1; }
+        else
+            pf_warn "The JVM does NOT trust the chain ${PVWA_HOST}:${PVWA_PORT} serves - JWT validation fails with PKIX and no session opens"
+            pf_info "PVWA certificate: ${PVWA_LEAF}"
+            pf_info "Issued by:        ${PVWA_ISSUER:-?}"
+            while :; do
+                c="$(pf_choose "The CA that signed the CURRENT PVWA certificate must be in the trust store." \
+                     "Point at that CA file - it is imported as jwt_endpoint_cert" \
+                     "Continue without it")"
+                [[ "${c}" == "1" ]] || break
+                p="$(pf_ask_path "CA certificate that issued the PVWA certificate (PEM or DER)")" || break
+                n=$((n+1)); cp "${bundle}" "${plus}"; pem_append "${p}" "${plus}" "${tmp}/x${n}"
+                prc=0; pvwa_trust_probe "${plus}" "${UPG_PSMGW_ENDPOINT}" || prc=$?
+                if [[ ${prc} -eq 0 || ${prc} -eq 2 ]]; then
+                    CERT_PVWA_CA="${p}"
+                    pf_fix "PVWA CA: ${p} completes the chain - it is imported as jwt_endpoint_cert before the start"
+                    [[ ${prc} -eq 2 ]] && { rc=2; break; }
+                    rm -rf "${tmp}"; return 1
+                fi
+                echo "${RED}  ${p} does not complete the chain of ${PVWA_HOST} - the issuer needed is: ${PVWA_ISSUER:-?}${NC}"
+            done
+            if [[ ${rc} -ne 2 ]]; then
+                rm -rf "${tmp}"
+                pf_stop "PVWA is not trusted by the JVM trust store - the CA of the current PVWA certificate is needed (issuer: ${PVWA_ISSUER:-?})"
+                return 2
+            fi
+        fi
+    fi
+
+    case "${rc}" in
+        0)  pf_ok "The JVM trust store accepts the chain ${PVWA_HOST}:${PVWA_PORT} serves, and the certificate is issued for that name"
+            rm -rf "${tmp}"; return 0 ;;
+        2)  pf_warn "The PVWA certificate is not issued for ${PVWA_HOST} (it covers: ${PVWA_SAN:-no SAN entries}) - Java rejects it and JWT validation fails"
+            c="$(pf_choose "EndPointAddress must use a name the PVWA certificate covers." \
+                 "Enter another PVWA address now" \
+                 "Continue without changing it")"
+            if [[ "${c}" == "1" ]]; then
+                NEW_PVWA_ADDRESS=""
+                if certs_ask_endpoint; then
+                    prc=0; pvwa_trust_probe "$( [[ -s "${plus}" ]] && echo "${plus}" || echo "${bundle}" )" "${UPG_PSMGW_ENDPOINT}" || prc=$?
+                    if [[ ${prc} -eq 0 ]]; then
+                        pf_fix "EndPointAddress ${UPG_PSMGW_ENDPOINT}: the certificate covers this name and the chain is trusted"
+                        rm -rf "${tmp}"; return 1
+                    fi
+                    pf_warn "With ${UPG_PSMGW_ENDPOINT} the PVWA check still fails"
+                fi
+            fi
+            rm -rf "${tmp}"
+            pf_stop "EndPointAddress uses a name the PVWA certificate does not cover (it covers: ${PVWA_SAN:-no SAN entries})"
+            return 2 ;;
+        *)  pf_info "The certificate chain of PVWA could not be read now - trust is tested in the final checks"
+            rm -rf "${tmp}"; return 3 ;;
+    esac
+}
+
 pf_config_upgrade() {
     pf_head "Configuration and certificates"
     local c p
@@ -5703,31 +5846,40 @@ pf_config_upgrade() {
             || pf_warn "PVWA did not answer (HTTP ${code}) - sessions will not work until it does"
     fi
 
-    # --- trust store aliases --------------------------------------------------
+    # --- trust store: does the JVM accept what PVWA serves right now? ---------
     # Missing aliases are put back before Tomcat starts (trust_apply, every
     # mode): webapp_guacd_cert from guacd.conf, the PVWA CA from the saved copy
     # or from a file named here. A store rebuilt by the OS shows up here first.
+    # An alias being present proves nothing, though: after PVWA received a
+    # certificate from another CA the old jwt_endpoint_cert is still in the
+    # store and JWT validation fails with PKIX. So the chain PVWA serves is
+    # verified against the CONTENT of the store, plus what this run imports.
     if [[ -x "$(kt_of "${UPG_JAVA_CUR_HOME}")" && -f "${UPG_JAVA_CUR_CACERTS}" ]]; then
         export _PFCA="${CACERTS_PASS}"
         [[ "${UPG_JAVA_CUR_CACERTS_REAL}" == /etc/pki/ca-trust/extracted/* ]] \
             && pf_info "The JVM trust store is generated by update-ca-trust (RHEL) - keytool imports are lost when the OS rebuilds it"
+        local prc=0
+        pf_pvwa_trust || prc=$?
         if "$(kt_of "${UPG_JAVA_CUR_HOME}")" -list -alias jwt_endpoint_cert -keystore "${UPG_JAVA_CUR_CACERTS}" \
                 -storepass:env _PFCA >>"${LOG_FILE}" 2>&1; then
             pf_ok "PVWA CA (jwt_endpoint_cert) present in the current trust store"
         elif [[ -s "${TRUST_SAVE_DIR}/jwt_endpoint_cert.pem" ]]; then
             pf_warn "jwt_endpoint_cert is missing from the current trust store - it is put back from ${TRUST_SAVE_DIR} before the start"
-        else
+        elif [[ ${prc} -eq 0 ]]; then
+            pf_info "No jwt_endpoint_cert alias, but the store already trusts the PVWA chain (another alias or the system anchors)"
+        elif [[ ${prc} -eq 3 ]]; then
+            # PVWA could not be asked, so the content cannot be tested: the alias is all there is to go by.
             pf_warn "jwt_endpoint_cert is not in the current trust store - it may use a different alias"
             c="$(pf_choose "The PVWA CA must be in the trust store Tomcat runs with (JWT validation)." \
                  "Name the alias actually used" \
                  "Point at the PVWA CA file - it is imported as jwt_endpoint_cert" \
-                 "Continue (the final check tests the PVWA chain by content)")"
+                 "Continue (PVWA does not answer now, so its chain cannot be tested)")"
             case "${c}" in
                 1) printf '%b' "${YELLOW}  Alias name: ${NC}"; read -r p </dev/tty || p=""
                    [[ -n "${p}" ]] && { UPG_EXTRA_ALIASES+=("${p}"); pf_fix "Alias ${p} is kept and carried to a new JVM"; } ;;
                 2) p="$(pf_ask_path "Path to the PVWA CA certificate")" || p=""
                    [[ -n "${p}" ]] && { CERT_PVWA_CA="${p}"; pf_fix "PVWA CA will be imported from ${p}"; } ;;
-                *) pf_info "Continuing - see the trust checks at the end" ;;
+                *) pf_warn "Continuing without a known PVWA CA - see the trust checks at the end" ;;
             esac
         fi
         if [[ "${INTERNAL_COMM}" == "TLS" ]]; then
