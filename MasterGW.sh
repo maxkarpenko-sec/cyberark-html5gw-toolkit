@@ -3659,14 +3659,14 @@ upg_download_tomcat() {
 }
 
 upg_summary() {
-    local ttl="Upgrade"
-    case "${RUN_MODE}" in repair) ttl="Repair" ;; update) ttl="Update" ;; certs) ttl="Certificate change" ;; esac
+    local ttl="Upgrade" full=true t_pvwa
+    case "${RUN_MODE}" in repair) ttl="Repair" ;; update) ttl="Update" ;; certs) ttl="Certificate change"; full=false ;; esac
     log "STEP" "--- ${ttl} summary ---"
     echo "${CYAN}${BOLD}============================================================${NC}"
     printf '  CARKpsmgw:            %s  ->  %s\n' "${UPG_CUR_VER}" "${UPG_NEW_VER}"
     printf '  Java:                 %s  ->  %s\n' "${UPG_JAVA_CUR_MAJOR:-?}" \
         "$( [[ "${DO_JAVA}" == yes ]] && echo "${JAVA_MAJOR}" || echo "${UPG_JAVA_CUR_MAJOR:-?} (unchanged)" )"
-    printf '  Remove old JDK:       %s\n' "${DO_JAVA_REMOVE_OLD}"
+    ${full} && printf '  Remove old JDK:       %s\n' "${DO_JAVA_REMOVE_OLD}"
     printf '  Tomcat:               %s\n' \
         "$( [[ "${DO_TOMCAT}" == yes ]] && echo "${UPG_TOMCAT_NUM:-?} -> $(basename "${TOMCAT_UPG_ARCHIVE}")" || echo "${UPG_TOMCAT_NUM:-?} (unchanged)" )"
     if [[ "${DO_TOMCAT}" != "yes" && -n "${TOMCAT_UPG_ARCHIVE}" && -f "${TOMCAT_UPG_ARCHIVE}" ]]; then
@@ -3676,21 +3676,28 @@ upg_summary() {
     printf '  CATALINA_HOME:        %s\n' "${CATALINA_HOME}"
     printf '  Connector port:       %s (kept as is)\n' "${CONNECTOR_PORT}"
     printf '  Keystore:             %s (kept as is)\n' "${UPG_KEYSTORE:-${KEYSTORE}}"
-    printf '  Tomcat hardening:     RPM=%s webapps=%s listings=%s verbs=%s version=%s shutdown=%s\n' \
-        "${HARD_OPT_RPM}" "${HARD_OPT_WEBAPPS}" "${HARD_OPT_LISTINGS}" "${HARD_OPT_METHODS}" \
-        "${HARD_OPT_SERVERINFO}" "${HARD_OPT_SHUTDOWN}"
-    printf '  CIS host hardening:   %s\n' "${APPLY_HARDENING}"
+    if ${full}; then
+        printf '  Tomcat hardening:     RPM=%s webapps=%s listings=%s verbs=%s version=%s shutdown=%s\n' \
+            "${HARD_OPT_RPM}" "${HARD_OPT_WEBAPPS}" "${HARD_OPT_LISTINGS}" "${HARD_OPT_METHODS}" \
+            "${HARD_OPT_SERVERINFO}" "${HARD_OPT_SHUTDOWN}"
+        printf '  CIS host hardening:   %s\n' "${APPLY_HARDENING}"
+    fi
     printf '  Start services after: %s   Enable at boot: %s\n' "${PROD_START_SERVICES}" "${PROD_ENABLE_BOOT}"
-    printf '  Keep old Tomcat:      %s   Remove old JDK: %s\n' "${PROD_KEEP_OLD_TOMCAT}" "${DO_JAVA_REMOVE_OLD}"
-    printf '  psmgw.conf changes:   %s\n' "${DO_PSMGWCONF_EDIT}"
+    if ${full}; then
+        printf '  Keep old Tomcat:      %s   Remove old JDK: %s\n' "${PROD_KEEP_OLD_TOMCAT}" "${DO_JAVA_REMOVE_OLD}"
+        printf '  psmgw.conf changes:   %s\n' "${DO_PSMGWCONF_EDIT}"
+    fi
     printf '  EndPointAddress:      %s%s\n' "${UPG_PSMGW_ENDPOINT:-<not set>}" \
         "$( [[ -n "${UPG_PSMGW_ENDPOINT}" && "$(conf_get "${WEBAPP_CONF}" EndPointAddress)" != "${UPG_PSMGW_ENDPOINT}" ]] && echo "   (new - will be written to psmgw.conf)" )"
     printf '  Target / Internal:    %s / %s\n' "${TARGET_COMM}" "${INTERNAL_COMM}"
     printf '  Certificate replace:  %s\n' "${DO_CERT_REPLACE}"
+    # a CA taken in the pre-flight (PVWA not trusted) is imported as well, without its menu item
+    t_pvwa="${R_OPT_CERT_PVWA:-no}"
+    [[ "${t_pvwa}" != "yes" && -n "${CERT_PVWA_CA}" && -f "${CERT_PVWA_CA}" ]] && t_pvwa="yes ($(basename "${CERT_PVWA_CA}"), taken in the pre-flight)"
     [[ "${RUN_MODE}" == "repair" || "${RUN_MODE}" == "certs" ]] && printf '  Trust replacements:   root CA=%s  intermediate=%s  PVWA CA=%s  PSM CA=%s\n' \
-        "${R_OPT_CERT_ROOT:-no}" "${R_OPT_CERT_INT:-no}" "${R_OPT_CERT_PVWA:-no}" "${R_OPT_CERT_PSM:-no}"
+        "${R_OPT_CERT_ROOT:-no}" "${R_OPT_CERT_INT:-no}" "${t_pvwa}" "${R_OPT_CERT_PSM:-no}"
     printf '  Trust aliases:        verified and restored before the start (saved copies: %s)\n' "${TRUST_SAVE_DIR}"
-    printf '  RPM GPG check:        %s\n' "$(${HAS_GPG_KEY} && echo Yes || echo No)"
+    ${full} && printf '  RPM GPG check:        %s\n' "$(${HAS_GPG_KEY} && echo Yes || echo No)"
     echo "${CYAN}${BOLD}============================================================${NC}"
     echo "${YELLOW}  tomcat and guacd will be stopped - active HTML5 sessions will drop.${NC}"
     confirm "Start the ${ttl,,}?" || { log "INFO" "Cancelled by user"; exit 0; }
@@ -5493,7 +5500,7 @@ preflight_upgrade_choices() {
     echo "${CYAN}${BOLD}-- PRE-FLIGHT 2/2: what the selected options require --${NC}"
 
     pf_files_upgrade_choices
-    pf_hardening_state
+    [[ "${RUN_MODE}" == "certs" ]] || pf_hardening_state   # a certificates run hardens nothing
     pf_packages_choices
     preflight_verdict "2/2"
 }
