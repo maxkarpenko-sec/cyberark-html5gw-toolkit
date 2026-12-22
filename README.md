@@ -10,6 +10,10 @@
 | Tomcat | 9.0, 10.1, 11.0 |
 | Certificates | PFX, CRT + KEY, self-signed |
 
+![MasterGW.sh in a terminal: the menu, the Tomcat and Java update, the analysis with its health checks, the certificates menu](docs/demo.webp)
+
+*Recorded in a lab on Rocky Linux 9.6 with version 4.7.0, 2 min 7 s, uncut.*
+
 ## Modes
 
 1. **Fresh install**: Tomcat deployment, TLS keystore, guacd configuration, firewalld forward 443 -> connector port, JVM trust store.
