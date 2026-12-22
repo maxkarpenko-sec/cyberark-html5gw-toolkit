@@ -64,6 +64,10 @@ GW_FQDN=psmgw.example.local PVWA_ADDRESS=https://pvwa.example.local/PasswordVaul
 
 The log goes to `/var/log/cyberark_html5gw_install_<timestamp>.log`.
 
+## Changes in 4.7.1
+
+- Fixed: in "Update Java" from the repositories, log lines were shown in place of the build number, and an update was offered when the installed build was already the latest.
+
 ## Changes in 4.7.0
 
 - New **Analyze** mode (read-only) and an "analyze first" step in Repair.
