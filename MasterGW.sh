@@ -6640,6 +6640,9 @@ repair_tomcat_menu() {
 repair_java_repo_menu() {
     local m="${UPG_JAVA_CUR_MAJOR:-}" req="${JAVA_REQ_MIN:-${JAVA_MAJOR}}"
     local curfull="" inst_build="" latest="" c t others=() opts=() pick
+    # The first probe runs here, not inside $( ): there its messages would land
+    # in the build number and its result would be lost with the subshell.
+    repos_available || true
     [[ -n "${UPG_JAVA_CUR_HOME}" && -x "${UPG_JAVA_CUR_HOME}/bin/java" ]] \
         && curfull="$(java_full_version "${UPG_JAVA_CUR_HOME}/bin/java")"
     if [[ -n "${m}" ]]; then
